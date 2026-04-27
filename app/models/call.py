@@ -1,0 +1,61 @@
+from enum import Enum
+from typing import Any
+from pydantic import BaseModel, Field, field_validator
+
+
+class CallStatus(str, Enum):
+    queued = "queued"
+    in_progress = "in_progress"
+    completed = "completed"
+    failed = "failed"
+
+
+class CallRequest(BaseModel):
+    """Payload sent from the Flutter app to initiate a call."""
+
+    phone_number: str = Field(
+        ...,
+        description="E.164 or common format phone number to call",
+        examples=["+15550001234"],
+    )
+    task: str = Field(
+        ...,
+        min_length=1,
+        description="Natural-language instructions describing what Claude should accomplish on the call",
+        examples=["Change my reservation to a 6pm flight on March 15th"],
+    )
+    info: dict[str, str] = Field(
+        default_factory=dict,
+        description="Key-value pairs Claude can reference when asked for personal details",
+        examples=[{"Name": "Maxwell", "Confirmation number": "ABC123"}],
+    )
+    voice_id: str | None = Field(
+        default=None,
+        description="ElevenLabs voice ID to use (optional until phase 3)",
+    )
+
+    @field_validator("phone_number")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        digits = "".join(c for c in v if c.isdigit())
+        if len(digits) < 10:
+            raise ValueError("phone_number must contain at least 10 digits")
+        return v.strip()
+
+    @field_validator("task")
+    @classmethod
+    def validate_task(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("task must not be empty")
+        return v
+
+
+class CallResponse(BaseModel):
+    """Response returned after a call is queued."""
+
+    call_id: str
+    status: CallStatus
+    phone_number: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
