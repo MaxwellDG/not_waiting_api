@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.routes import calls
+from app.routes import calls, stream, audio, voices
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────
@@ -51,6 +51,9 @@ app.add_middleware(
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 app.include_router(calls.router)
+app.include_router(stream.router)
+app.include_router(audio.router)
+app.include_router(voices.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────────
@@ -70,7 +73,7 @@ async def health_detailed() -> dict:
         "status": "ok",
         "phases": {
             "phase_1_api": "ready",
-            "phase_2_twilio": "pending",
+            "phase_2_twilio": "ready",
             "phase_3_elevenlabs": "pending",
         },
         "config": {

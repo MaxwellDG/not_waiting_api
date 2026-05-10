@@ -11,13 +11,20 @@ class Settings(BaseSettings):
     # Anthropic
     anthropic_api_key: str = ""
 
-    # Twilio (phase 2)
+    # Twilio
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
     twilio_phone_number: str = ""
 
-    # ElevenLabs (phase 3)
+    # Deepgram
+    deepgram_api_key: str = ""
+
+    # Public URL (ngrok in dev, real domain in prod)
+    public_base_url: str = "https://your-ngrok-url.ngrok-free.app"
+
+    # ElevenLabs
     elevenlabs_api_key: str = ""
+    elevenlabs_voice_id: str = "pNInz6obpgDQGcFmaJgB"  # Adam (default)
 
     # Server
     host: str = "0.0.0.0"
