@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 
 class SessionStatus(str, Enum):
@@ -33,9 +34,22 @@ class CallSession:
     twilio_call_sid: str | None = None  # Real Twilio SID (used to update the live call)
     stream_sid: str | None = None       # Twilio Media Stream SID
     is_processing: bool = False         # True while handling a transcript (persists across WS reconnects)
+    monitor_clients: list[Any] = field(default_factory=list)  # Connected monitor WebSockets
+    taken_over: bool = False            # True when a human has taken over from the AI
 
     def add_turn(self, role: str, content: str) -> None:
         self.history.append(ConversationTurn(role=role, content=content))
+
+    async def broadcast_to_monitors(self, event: dict) -> None:
+        """Send a JSON event to all connected monitor WebSocket clients."""
+        dead = []
+        for ws in self.monitor_clients:
+            try:
+                await ws.send_json(event)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.monitor_clients.remove(ws)
 
     def to_anthropic_messages(self) -> list[dict]:
         return [{"role": t.role, "content": t.content} for t in self.history]

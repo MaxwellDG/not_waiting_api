@@ -19,8 +19,7 @@ from fastapi.responses import Response
 from app.models.session import get_session, delete_session, SessionStatus
 from app.services import claude_service
 from app.services.twilio_service import (
-    build_stream_twiml, speak_and_listen, speak_and_hang_up,
-    update_call, wss_url,
+    build_stream_twiml, update_call, wss_url,
 )
 from app.services.deepgram_service import DeepgramSession
 from app.config import settings
@@ -63,7 +62,7 @@ async def get_twiml(session_key: str) -> Response:
     try:
         from app.services.elevenlabs_service import synthesize
         from app.routes.audio import store_audio
-        audio_bytes = await synthesize(opening)
+        audio_bytes = await synthesize(opening, voice_id=session.voice_id)
         audio_id = store_audio(audio_bytes)
         play_url = f"{settings.public_base_url}/audio/{audio_id}.mp3"
     except Exception as e:
@@ -106,56 +105,39 @@ async def media_stream(websocket: WebSocket, session_key: str) -> None:
         return
 
     async def on_transcript(text: str) -> None:
-        # Use session-level flag so it persists across WebSocket reconnects
-        if session.is_processing:
-            logger.debug("Skipping transcript — already processing: %s", text)
+        # Always forward transcripts to any connected monitors so they can
+        # read along with what the recipient is saying in real-time.
+        asyncio.create_task(session.broadcast_to_monitors({
+            "type": "transcript",
+            "text": text,
+        }))
+
+        # If a human took over or we're mid-response, don't start another turn.
+        if session.taken_over or session.is_processing:
+            logger.debug("Skipping transcript — processing=%s taken_over=%s: %s",
+                         session.is_processing, session.taken_over, text)
             return
         session.is_processing = True
-        try:
-            logger.info("Processing transcript for %s: %s", session_key, text[:80])
-            twilio_sid = session.twilio_call_sid or session_key
 
-            # ── Call Claude; only play a filler if it takes > 2 seconds ────────
-            claude_task = asyncio.create_task(
-                claude_service.get_response(session, text)
-            )
+        # Barge-in: immediately cancel any audio Twilio is currently playing.
+        # Pushing a plain <Connect><Stream> TwiML causes Twilio to abort the
+        # active <Play> verb and re-open the WebSocket — the AI cuts off
+        # instantly and the caller's new words get processed from silence.
+        twilio_sid = session.twilio_call_sid
+        if twilio_sid:
+            ws = wss_url(f"/stream/ws/{session_key}")
+            asyncio.create_task(update_call(twilio_sid, (
+                f"<Response>"
+                f"<Connect><Stream url='{ws}'>"
+                f"<Parameter name='session_key' value='{session_key}'/>"
+                f"</Stream></Connect>"
+                f"</Response>"
+            )))
 
-            try:
-                # Wait up to 2 s — if Claude responds in time, no filler needed
-                response_text = await asyncio.wait_for(
-                    asyncio.shield(claude_task), timeout=2.0
-                )
-            except asyncio.TimeoutError:
-                # Claude is still thinking — play a one-off filler sound
-                filler_url = await _synthesize_to_url(random.choice(_FILLERS))
-                if filler_url:
-                    ws = wss_url(f"/stream/ws/{session_key}")
-                    filler_twiml = (
-                        f"<Response>"
-                        f"<Play>{filler_url}</Play>"
-                        f"<Connect><Stream url='{ws}'>"
-                        f"<Parameter name='session_key' value='{session_key}'/>"
-                        f"</Stream></Connect>"
-                        f"</Response>"
-                    )
-                    await update_call(twilio_sid, filler_twiml)
-
-                # Now wait for Claude to actually finish
-                response_text = await claude_task
-            clean = claude_service.clean_response(response_text)
-            end = claude_service.should_end_call(response_text)
-
-            if end:
-                logger.info("Task complete — speaking farewell for session %s", session_key)
-                await speak_and_hang_up(twilio_sid, clean)
-                delete_session(session_key)
-            else:
-                await speak_and_listen(twilio_sid, session_key, clean)
-
-        except Exception as e:
-            logger.exception("Error handling transcript for %s: %s", session_key, e)
-        finally:
-            session.is_processing = False
+        # Detach into an independent task so it survives WebSocket/Deepgram
+        # closure (which happens when the barge-in or filler TwiML re-opens
+        # the stream)
+        asyncio.create_task(_handle_transcript(session, session_key, text))
 
     dg = DeepgramSession(on_transcript=on_transcript)
     try:
@@ -224,12 +206,181 @@ async def _ws_messages(ws: WebSocket):
             return
 
 
-async def _synthesize_to_url(text: str) -> str | None:
+async def _handle_transcript(session, session_key: str, text: str) -> None:
+    """Process a transcript using a streaming + parallel-synthesis pipeline.
+
+    Flow:
+      1. Claude streams sentence-by-sentence into a queue.
+      2. Each sentence immediately kicks off an ElevenLabs synthesis task.
+      3. If no sentence arrives within 2 s, a filler is played while we wait.
+      4. Once all sentences and all synthesis tasks are done, a single Twilio
+         update delivers the ordered audio — no extra round-trips.
+
+    Runs as an independent asyncio task so it survives WebSocket/Deepgram
+    teardown triggered by filler TwiML updates.
+    """
+    try:
+        logger.info("Processing transcript for %s: %s", session_key, text[:80])
+        twilio_sid = session.twilio_call_sid or session_key
+
+        # ── 1. Stream Claude sentences into a queue ────────────────────────
+        sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def _stream_to_queue() -> None:
+            async for sentence in claude_service.stream_sentences(session, text):
+                await sentence_queue.put(sentence)
+            await sentence_queue.put(None)  # sentinel — stream is done
+
+        streaming_task = asyncio.create_task(_stream_to_queue())
+
+        # ── 2. Wait up to 2 s for the first sentence ───────────────────────
+        try:
+            first_sentence = await asyncio.wait_for(
+                sentence_queue.get(), timeout=2.0
+            )
+        except asyncio.TimeoutError:
+            # Still thinking — play a filler then wait without a deadline
+            filler_url = await _synthesize_to_url(
+                random.choice(_FILLERS), voice_id=session.voice_id
+            )
+            if filler_url:
+                ws = wss_url(f"/stream/ws/{session_key}")
+                await update_call(twilio_sid, (
+                    f"<Response><Play>{filler_url}</Play>"
+                    f"<Connect><Stream url='{ws}'>"
+                    f"<Parameter name='session_key' value='{session_key}'/>"
+                    f"</Stream></Connect></Response>"
+                ))
+            first_sentence = await sentence_queue.get()
+
+        if first_sentence is None:
+            # Empty response from Claude — nothing to play
+            return
+
+        # ── 3. Collect remaining sentences; synthesise each in parallel ────
+        sentences: list[str] = []
+        synthesis_tasks: list[asyncio.Task] = []
+        url_map: dict[int, list[str]] = {}
+
+        async def _synthesize_sentence(s: str, idx: int) -> None:
+            """Synthesize one sentence (handling digit-group pauses) into url_map."""
+            from app.services.elevenlabs_service import split_for_pauses, synthesize
+            from app.routes.audio import store_audio
+            try:
+                chunks = split_for_pauses(s)
+                urls: list[str] = []
+                for chunk in chunks:
+                    audio_bytes = await synthesize(chunk, voice_id=session.voice_id)
+                    audio_id = store_audio(audio_bytes)
+                    urls.append(f"{settings.public_base_url}/audio/{audio_id}.mp3")
+                url_map[idx] = urls
+            except Exception as exc:
+                logger.warning("Synthesis failed for sentence %d: %s", idx, exc)
+                url_map[idx] = []
+
+        def _enqueue_sentence(s: str) -> None:
+            idx = len(sentences)
+            sentences.append(s)
+            synthesis_tasks.append(
+                asyncio.create_task(_synthesize_sentence(s, idx))
+            )
+
+        _enqueue_sentence(first_sentence)
+
+        # Drain remaining sentences as they arrive from the Claude stream
+        while True:
+            sentence = await sentence_queue.get()
+            if sentence is None:
+                break
+            _enqueue_sentence(sentence)
+
+        # Wait for all synthesis tasks AND the streaming task (writes history)
+        await asyncio.gather(*synthesis_tasks, streaming_task)
+
+        # ── 4. Build audio TwiML fragment from ordered URLs ────────────────
+        parts: list[str] = []
+        for i in range(len(sentences)):
+            urls = url_map.get(i, [])
+            for j, url in enumerate(urls):
+                parts.append(f"<Play>{url}</Play>")
+                if j < len(urls) - 1:
+                    parts.append("<Pause length='2'/>")
+        audio_fragment = "".join(parts)
+
+        full_response = " ".join(sentences)
+        end = claude_service.should_end_call(full_response)
+        ws = wss_url(f"/stream/ws/{session_key}")
+
+        # Notify monitors: what the AI is about to say + all audio URLs so the
+        # Flutter app can play the actual synthesized audio in real-time.
+        all_urls = [url for i in range(len(sentences)) for url in url_map.get(i, [])]
+        asyncio.create_task(session.broadcast_to_monitors({
+            "type": "ai_speak",
+            "text": full_response,
+            "urls": all_urls,
+        }))
+
+        if end:
+            logger.info("Task complete — farewell for session %s", session_key)
+            twiml = f"<Response>{audio_fragment}<Hangup/></Response>"
+            await update_call(twilio_sid, twiml)
+            asyncio.create_task(session.broadcast_to_monitors({"type": "call_ended"}))
+            delete_session(session_key)
+        else:
+            twiml = (
+                f"<Response>{audio_fragment}"
+                f"<Connect><Stream url='{ws}'>"
+                f"<Parameter name='session_key' value='{session_key}'/>"
+                f"</Stream></Connect></Response>"
+            )
+            await update_call(twilio_sid, twiml)
+
+    except Exception as e:
+        logger.exception("Error handling transcript for %s: %s", session_key, e)
+    finally:
+        session.is_processing = False
+
+
+# ── Monitor WebSocket ─────────────────────────────────────────────────────────
+
+@router.websocket("/monitor/ws/{session_key}")
+async def monitor_stream(websocket: WebSocket, session_key: str) -> None:
+    """Real-time call monitoring WebSocket for the Flutter app.
+
+    Sends JSON events:
+      {"type": "transcript", "text": "..."}      — recipient said something
+      {"type": "ai_speak",   "text": "...", "urls": [...]}  — AI is speaking
+      {"type": "call_ended"}                      — call finished naturally
+      {"type": "taken_over"}                      — human took over the call
+    """
+    await websocket.accept()
+    session = get_session(session_key)
+    if not session:
+        await websocket.close(code=4004, reason="Session not found")
+        return
+
+    session.monitor_clients.append(websocket)
+    logger.info("Monitor connected for session %s (total=%d)",
+                session_key, len(session.monitor_clients))
+    try:
+        # Keep the connection alive — we only push events, but handle pings
+        while True:
+            try:
+                await websocket.receive_text()
+            except WebSocketDisconnect:
+                break
+    finally:
+        if websocket in session.monitor_clients:
+            session.monitor_clients.remove(websocket)
+        logger.info("Monitor disconnected for session %s", session_key)
+
+
+async def _synthesize_to_url(text: str, voice_id: str | None = None) -> str | None:
     """Synthesize text with ElevenLabs and return a playable URL, or None on failure."""
     try:
         from app.services.elevenlabs_service import synthesize
         from app.routes.audio import store_audio
-        audio_bytes = await synthesize(text)
+        audio_bytes = await synthesize(text, voice_id=voice_id)
         audio_id = store_audio(audio_bytes)
         return f"{settings.public_base_url}/audio/{audio_id}.mp3"
     except Exception as e:

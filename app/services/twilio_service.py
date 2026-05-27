@@ -51,6 +51,21 @@ def place_call(session_key: str, to: str) -> str:
     return call.sid
 
 
+def place_call_with_twiml(to: str, twiml: str) -> str:
+    """Place an outbound call using inline TwiML. Returns the Twilio call SID.
+
+    Used for take-over conference calls where we want to dial the user's phone
+    directly with conference TwiML rather than a webhook URL.
+    """
+    call = _client().calls.create(
+        to=to,
+        from_=settings.twilio_phone_number,
+        twiml=twiml,
+    )
+    logger.info("Twilio call placed (twiml)", extra={"twilio_sid": call.sid, "to": to})
+    return call.sid
+
+
 def build_stream_twiml(session_key: str, play_url: str | None = None) -> str:
     """Return TwiML that optionally plays a greeting, then opens a Media Stream WebSocket."""
     response = VoiceResponse()
@@ -67,25 +82,49 @@ def build_stream_twiml(session_key: str, play_url: str | None = None) -> str:
     return str(response)
 
 
+async def _build_audio_plays(text: str, voice_id: str | None, pause_secs: int = 2) -> str:
+    """Synthesize text with ElevenLabs and return a TwiML fragment.
+
+    If the text contains digit groups separated by [PAUSE] markers (or has long
+    digit sequences that get auto-split), each chunk is synthesized separately
+    and joined with Twilio <Pause> verbs. This guarantees audible pacing — no
+    dependency on SSML support in ElevenLabs.
+
+    Returns a string of <Play> and <Pause> tags (no outer <Response> wrapper).
+    """
+    from app.services.elevenlabs_service import split_for_pauses, synthesize
+    from app.routes.audio import store_audio
+
+    chunks = split_for_pauses(text)
+    parts: list[str] = []
+    for i, chunk in enumerate(chunks):
+        audio_bytes = await synthesize(chunk, voice_id=voice_id)
+        audio_id = store_audio(audio_bytes)
+        play_url = f"{settings.public_base_url}/audio/{audio_id}.mp3"
+        parts.append(f"<Play>{play_url}</Play>")
+        if i < len(chunks) - 1:
+            parts.append(f"<Pause length='{pause_secs}'/>")
+
+    return "".join(parts)
+
+
 async def speak_and_listen(twilio_call_sid: str, session_key: str, text: str, voice_id: str | None = None) -> None:
     """Synthesize Claude's response with ElevenLabs then re-open the Media Stream.
 
     twilio_call_sid — the real Twilio SID used to update the live call.
     session_key     — our UUID used in the WebSocket URL for session lookup.
     voice_id        — optional ElevenLabs voice override (uses config default if None).
-    """
-    from app.services.elevenlabs_service import synthesize
-    from app.routes.audio import store_audio
 
+    Long digit sequences are automatically split into groups with 2-second
+    Twilio <Pause> verbs between them, ensuring reliable pacing.
+    """
     ws_url = _wss_url(f"/stream/ws/{session_key}")
 
     try:
-        audio_bytes = await synthesize(text, voice_id=voice_id)
-        audio_id = store_audio(audio_bytes)
-        play_url = f"{settings.public_base_url}/audio/{audio_id}.mp3"
+        audio_fragment = await _build_audio_plays(text, voice_id=voice_id)
         twiml = (
             f"<Response>"
-            f"<Play>{play_url}</Play>"
+            f"{audio_fragment}"
             f"<Connect>"
             f"<Stream url='{ws_url}'>"
             f"<Parameter name='session_key' value='{session_key}'/>"
@@ -119,19 +158,14 @@ async def speak_and_listen(twilio_call_sid: str, session_key: str, text: str, vo
 async def speak_and_hang_up(twilio_call_sid: str, text: str, voice_id: str | None = None) -> None:
     """Speak a farewell message with ElevenLabs then immediately hang up.
 
-    Uses <Play><Hangup/> — no stream is re-opened, so the call ends cleanly
+    Uses <Play>...<Hangup/> — no stream is re-opened, so the call ends cleanly
     as soon as the audio finishes playing.
     """
-    from app.services.elevenlabs_service import synthesize
-    from app.routes.audio import store_audio
-
     try:
-        audio_bytes = await synthesize(text, voice_id=voice_id)
-        audio_id = store_audio(audio_bytes)
-        play_url = f"{settings.public_base_url}/audio/{audio_id}.mp3"
+        audio_fragment = await _build_audio_plays(text, voice_id=voice_id)
         twiml = (
             f"<Response>"
-            f"<Play>{play_url}</Play>"
+            f"{audio_fragment}"
             f"<Hangup/>"
             f"</Response>"
         )

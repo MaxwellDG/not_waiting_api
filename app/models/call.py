@@ -55,6 +55,7 @@ class CallResponse(BaseModel):
     """Response returned after a call is queued."""
 
     call_id: str
+    session_key: str   # Our internal UUID — used for the monitor WebSocket and takeover API
     status: CallStatus
     phone_number: str
     message: str
