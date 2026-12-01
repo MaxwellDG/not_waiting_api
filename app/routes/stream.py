@@ -62,8 +62,8 @@ async def get_twiml(session_key: str) -> Response:
     try:
         from app.services.elevenlabs_service import synthesize
         from app.routes.audio import store_audio
-        audio_bytes = await synthesize(opening, voice_id=session.voice_id)
-        audio_id = store_audio(audio_bytes)
+        result = await synthesize(opening, voice_id=session.voice_id)
+        audio_id = store_audio(result.audio)
         play_url = f"{settings.public_base_url}/audio/{audio_id}.mp3"
     except Exception as e:
         logger.warning("ElevenLabs failed for opening (%s), falling back to Polly", e)
@@ -258,20 +258,55 @@ async def _handle_transcript(session, session_key: str, text: str) -> None:
             return
 
         # ── 3. Collect remaining sentences; synthesise each in parallel ────
+        # Capture the prior assistant turn now. stream_sentences() only
+        # appends the current assistant turn after the Claude stream ends,
+        # so history still holds the previous turn at this point.
+        prior_assistant = ""
+        for turn in reversed(session.history):
+            if getattr(turn, "role", None) == "assistant":
+                prior_assistant = (turn.content or "").strip()
+                break
+
         sentences: list[str] = []
         synthesis_tasks: list[asyncio.Task] = []
         url_map: dict[int, list[str]] = {}
 
-        async def _synthesize_sentence(s: str, idx: int) -> None:
-            """Synthesize one sentence (handling digit-group pauses) into url_map."""
+        async def _synthesize_sentence(
+            s: str,
+            idx: int,
+            previous_text: str | None,
+            next_text: str | None,
+        ) -> None:
+            """Synthesize one sentence (handling digit-group pauses) into url_map.
+
+            Uses text-based request stitching (previous_text / next_text),
+            not previous_request_ids, so sentences in a turn can still be
+            synthesized in parallel as they stream in. next_text is only
+            set when already known (e.g. later pause-split chunks of the
+            same sentence). Later sentences in the turn are usually not
+            known yet, so next_text is typically None at the sentence level.
+            """
             from app.services.elevenlabs_service import split_for_pauses, synthesize
             from app.routes.audio import store_audio
             try:
                 chunks = split_for_pauses(s)
                 urls: list[str] = []
-                for chunk in chunks:
-                    audio_bytes = await synthesize(chunk, voice_id=session.voice_id)
-                    audio_id = store_audio(audio_bytes)
+                for i, chunk in enumerate(chunks):
+                    preceding = " ".join(chunks[:i]).strip()
+                    following = " ".join(chunks[i + 1:]).strip()
+                    chunk_prev = " ".join(
+                        p for p in (previous_text, preceding) if p
+                    ).strip() or None
+                    chunk_next = " ".join(
+                        p for p in (following, next_text) if p
+                    ).strip() or None
+                    result = await synthesize(
+                        chunk,
+                        voice_id=session.voice_id,
+                        previous_text=chunk_prev,
+                        next_text=chunk_next,
+                    )
+                    audio_id = store_audio(result.audio)
                     urls.append(f"{settings.public_base_url}/audio/{audio_id}.mp3")
                 url_map[idx] = urls
             except Exception as exc:
@@ -279,10 +314,20 @@ async def _handle_transcript(session, session_key: str, text: str) -> None:
                 url_map[idx] = []
 
         def _enqueue_sentence(s: str) -> None:
+            # Snapshot previous_text at enqueue time so later sentences
+            # don't race into a task that is already running.
+            prev_parts = []
+            if prior_assistant:
+                prev_parts.append(prior_assistant)
+            prev_parts.extend(sentences)
+            previous_text = " ".join(prev_parts).strip() or None
             idx = len(sentences)
             sentences.append(s)
+            # next_text is unknown while sentences are still streaming.
             synthesis_tasks.append(
-                asyncio.create_task(_synthesize_sentence(s, idx))
+                asyncio.create_task(
+                    _synthesize_sentence(s, idx, previous_text, None)
+                )
             )
 
         _enqueue_sentence(first_sentence)
@@ -380,8 +425,8 @@ async def _synthesize_to_url(text: str, voice_id: str | None = None) -> str | No
     try:
         from app.services.elevenlabs_service import synthesize
         from app.routes.audio import store_audio
-        audio_bytes = await synthesize(text, voice_id=voice_id)
-        audio_id = store_audio(audio_bytes)
+        result = await synthesize(text, voice_id=voice_id)
+        audio_id = store_audio(result.audio)
         return f"{settings.public_base_url}/audio/{audio_id}.mp3"
     except Exception as e:
         logger.warning("Filler synthesis failed: %s", e)

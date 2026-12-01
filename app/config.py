@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     # ElevenLabs
     elevenlabs_api_key: str = ""
     elevenlabs_voice_id: str = "pNInz6obpgDQGcFmaJgB"  # Adam (default)
+    elevenlabs_model_id: str = "eleven_v4_turbo"
 
     # Server
     host: str = "0.0.0.0"

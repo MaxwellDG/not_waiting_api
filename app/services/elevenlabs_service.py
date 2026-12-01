@@ -1,23 +1,41 @@
 """ElevenLabs text-to-speech service.
 
 Converts Claude's text response to natural-sounding MP3 audio
-using ElevenLabs' turbo model for low latency.
+using ElevenLabs (default: eleven_v4_turbo) for low latency.
 
 Number pacing:
   Long digit sequences (6+ digits) are auto-split into groups with [PAUSE]
   markers. split_for_pauses() returns individual text chunks; callers
   synthesize each chunk separately and insert Twilio <Pause> verbs between
   them. This is 100 % reliable — no SSML required.
+
+  apply_text_normalization="on" spells out numbers in each chunk, but
+  split_for_pauses() is still needed: normalization does not insert the
+  inter-group Twilio pauses used when reading confirmation numbers.
 """
+
+from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
+
 import httpx
+
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://api.elevenlabs.io/v1"
+_FALLBACK_MODEL_ID = "eleven_flash_v2_5"
+
+# Voice settings allowed on Eleven v4 / v4 Turbo: stability and
+# similarity_boost only. Style and Speed are not available on v4.
+# https://elevenlabs.io/docs/overview/capabilities/text-to-speech/eleven-v4
+_VOICE_SETTINGS = {
+    "stability": 0.5,
+    "similarity_boost": 0.75,
+}
 
 # Voice IDs for easy reference
 VOICES = {
@@ -27,6 +45,15 @@ VOICES = {
     "bella":   "EXAVITQu4vr4xnSDxMaL",
     "Antoni":  "ErXwobaYiN019PkySvjV",
 }
+
+
+@dataclass(frozen=True)
+class SynthesisResult:
+    """Audio bytes plus the ElevenLabs request-id used for request stitching."""
+
+    audio: bytes
+    request_id: str | None = None
+    model_id: str = ""
 
 
 def _group_digits(digits: str) -> str:
@@ -97,12 +124,50 @@ async def delete_voice(voice_id: str) -> None:
         logger.info("ElevenLabs voice deleted: %s", voice_id)
 
 
-async def synthesize(text: str, voice_id: str | None = None) -> bytes:
-    """Convert text to MP3 audio bytes using ElevenLabs turbo model.
+def _build_payload(
+    text: str,
+    model_id: str,
+    previous_text: str | None,
+    next_text: str | None,
+    previous_request_ids: list[str] | None,
+) -> dict:
+    payload: dict = {
+        "text": text,
+        "model_id": model_id,
+        "voice_settings": dict(_VOICE_SETTINGS),
+        "apply_text_normalization": "on",
+    }
+    if previous_text:
+        payload["previous_text"] = previous_text
+    if next_text:
+        payload["next_text"] = next_text
+    if previous_request_ids:
+        # API accepts at most 3 IDs; closest prior request should be last.
+        # If previous_request_ids is sent, previous_text is ignored by the API.
+        payload["previous_request_ids"] = previous_request_ids[-3:]
+    return payload
+
+
+async def synthesize(
+    text: str,
+    voice_id: str | None = None,
+    previous_text: str | None = None,
+    next_text: str | None = None,
+    previous_request_ids: list[str] | None = None,
+) -> SynthesisResult:
+    """Convert text to MP3 audio using the configured ElevenLabs model.
+
+    Optional previous_text / next_text / previous_request_ids enable request
+    stitching so intonation carries across sentence chunks. Prefer
+    previous_text (not request IDs) when synthesizing sentences in parallel,
+    because a request-id can only be reused after that request has finished.
 
     Any [PAUSE] markers are stripped before synthesis — callers that need
     pacing between digit groups should use split_for_pauses() to get
     individual chunks and synthesize each one separately.
+
+    If the configured model returns a 4xx, retries once with
+    eleven_flash_v2_5 so a call never goes silent from a model-id mismatch.
     """
     vid = voice_id or settings.elevenlabs_voice_id
 
@@ -114,20 +179,41 @@ async def synthesize(text: str, voice_id: str | None = None) -> bytes:
         "xi-api-key": settings.elevenlabs_api_key,
         "Content-Type": "application/json",
     }
-    payload = {
-        "text": clean_text,
-        "model_id": "eleven_turbo_v2_5",
-        "voice_settings": {
-            "stability": 0.5,
-            "similarity_boost": 0.75,
-        },
-    }
+    model_id = settings.elevenlabs_model_id
+    payload = _build_payload(
+        clean_text,
+        model_id,
+        previous_text,
+        next_text,
+        previous_request_ids,
+    )
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         response = await client.post(url, headers=headers, json=payload)
+        if (
+            400 <= response.status_code < 500
+            and model_id != _FALLBACK_MODEL_ID
+        ):
+            logger.warning(
+                "ElevenLabs model %s failed with HTTP %s; retrying once with %s: %s",
+                model_id,
+                response.status_code,
+                _FALLBACK_MODEL_ID,
+                response.text[:300],
+            )
+            model_id = _FALLBACK_MODEL_ID
+            payload["model_id"] = model_id
+            response = await client.post(url, headers=headers, json=payload)
         response.raise_for_status()
+        # Stitching docs use the 'request-id' response header.
+        # https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/request-stitching
+        request_id = response.headers.get("request-id")
         logger.info(
-            "ElevenLabs synthesized %d chars → %d bytes",
-            len(clean_text), len(response.content),
+            "ElevenLabs synthesized %d chars → %d bytes model=%s request_id=%s",
+            len(clean_text), len(response.content), model_id, request_id,
         )
-        return response.content
+        return SynthesisResult(
+            audio=response.content,
+            request_id=request_id,
+            model_id=model_id,
+        )
