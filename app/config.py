@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     elevenlabs_api_key: str = ""
     elevenlabs_voice_id: str = "pNInz6obpgDQGcFmaJgB"  # Adam (default)
     elevenlabs_model_id: str = "eleven_v4_turbo"
+    # How live call audio is streamed: "ttd" = persistent Text-to-Dialogue
+    # WebSocket (lowest latency for v4), "rest" = REST /stream per sentence.
+    # Either way it falls back to REST, then Flash v2.5, then Twilio <Say>.
+    elevenlabs_stream_mode: str = "ttd"
 
     # Server
     host: str = "0.0.0.0"

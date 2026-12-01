@@ -36,6 +36,10 @@ class CallSession:
     is_processing: bool = False         # True while handling a transcript (persists across WS reconnects)
     monitor_clients: list[Any] = field(default_factory=list)  # Connected monitor WebSockets
     taken_over: bool = False            # True when a human has taken over from the AI
+    media: Any = None                   # Live CallMedia controller for the open Media Stream
+    opening_task: Any = None            # asyncio.Task producing the opening line
+    opening_spoken: bool = False        # True once the opening line has been played
+    ended: bool = False                 # True once the AI has hung up
 
     def add_turn(self, role: str, content: str) -> None:
         self.history.append(ConversationTurn(role=role, content=content))

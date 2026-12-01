@@ -29,8 +29,17 @@ TranscriptCallback = Callable[[str], Awaitable[None]]
 class DeepgramSession:
     """Wraps a single Deepgram live-transcription connection for one call."""
 
-    def __init__(self, on_transcript: TranscriptCallback) -> None:
+    def __init__(
+        self,
+        on_transcript: TranscriptCallback,
+        on_interim: TranscriptCallback | None = None,
+    ) -> None:
+        """on_transcript fires for final transcripts (a finished phrase).
+        on_interim (optional) fires for partial, still-changing transcripts;
+        the media stream uses it to detect barge-in while the AI is talking.
+        """
         self._on_transcript = on_transcript
+        self._on_interim = on_interim
         self._connection = None
         self._loop = asyncio.get_event_loop()
 
@@ -58,7 +67,9 @@ class DeepgramSession:
             sample_rate=8000,
             channels=1,
             punctuate=True,
-            interim_results=False,      # only fire on final transcripts
+            # Interim results are only used for barge-in detection; turns are
+            # still driven by final transcripts, exactly as before.
+            interim_results=self._on_interim is not None,
             endpointing=500,            # ms of silence before finalising
             smart_format=True,
         )
@@ -82,9 +93,13 @@ class DeepgramSession:
         try:
             alt = result.channel.alternatives[0]
             transcript = alt.transcript.strip()
-            if transcript:
+            if not transcript:
+                return
+            if getattr(result, "is_final", True):
                 logger.debug("Transcript: %s", transcript)
                 await self._on_transcript(transcript)
+            elif self._on_interim is not None:
+                await self._on_interim(transcript)
         except (AttributeError, IndexError):
             pass
 

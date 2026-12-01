@@ -106,6 +106,13 @@ async def takeover_call(session_key: str, request: TakeoverRequest) -> dict:
     # Flag to stop the AI from processing any more transcripts
     session.taken_over = True
 
+    # Cut off any AI audio still playing on the live Media Stream
+    if session.media is not None:
+        try:
+            await session.media.stop_speaking()
+        except Exception as e:
+            logger.warning("Could not stop AI audio before takeover: %s", e)
+
     conference_name = f"takeover-{session_key[:8]}"
 
     # Redirect the recipient's existing call into a conference
