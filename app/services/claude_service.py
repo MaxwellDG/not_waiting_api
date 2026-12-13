@@ -62,7 +62,7 @@ def build_system_prompt(session: CallSession) -> str:
         else ""
     )
 
-    return f"""You are making a phone call on behalf of the user. \
+    base_prompt = f"""You are making a phone call on behalf of the user. \
 Speak naturally — you are talking, not writing, so keep responses \
 concise and conversational. Do not reveal that you are an AI.
 
@@ -99,6 +99,7 @@ Have a nice day!" or "Thanks so much, have a nice day, bye!"
 - You are NEVER allowed to say "have a nice day" at any other point in the \
 conversation — only when you are ready to hang up. This phrase is what \
 triggers the system to end the call."""
+    return base_prompt + session.extra_prompt
 
 
 async def stream_sentences(

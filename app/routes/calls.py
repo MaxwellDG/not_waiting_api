@@ -3,13 +3,69 @@ import uuid
 import logging
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from app.models.call import CallRequest, CallResponse, CallStatus
+from app.models.call import CallRequest, CallResponse, CallStatus, TestCallRequest
 from app.models.session import create_session, get_session
 from app.services import twilio_service
+from app.services.scenarios import SCENARIOS, build_scenario_prompt
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/calls", tags=["calls"])
+
+
+@router.post(
+    "/test",
+    response_model=CallResponse,
+    summary="Place a practice call where the AI plays a customer",
+)
+async def initiate_test_call(request: TestCallRequest) -> CallResponse:
+    """Call the user and play a customer for one of the built-in scenarios.
+
+    The scenario mission becomes the call task, and the play-along /
+    stay-on-topic instructions are appended to the normal system prompt, so
+    every existing rule (goodbye hang-up, barge-in, etc.) still applies.
+    """
+    scenario = SCENARIOS[request.scenario]
+    session_key = str(uuid.uuid4())
+
+    create_session(
+        call_sid=session_key,
+        phone_number=request.phone_number,
+        task=scenario.mission,
+        info={},
+        voice_id=request.voice_id,
+        extra_prompt=build_scenario_prompt(scenario, request.agent_name),
+    )
+
+    try:
+        real_sid = await asyncio.to_thread(
+            twilio_service.place_call, session_key, request.phone_number
+        )
+    except Exception as e:
+        logger.exception("Failed to place test call: %s", e)
+        raise HTTPException(status_code=502, detail=f"Twilio error: {e}") from e
+
+    session = get_session(session_key)
+    if session:
+        session.twilio_call_sid = real_sid
+
+    logger.info(
+        "Test call initiated",
+        extra={"session_key": session_key, "sid": real_sid, "scenario": scenario.key},
+    )
+
+    return CallResponse(
+        call_id=real_sid,
+        session_key=session_key,
+        status=CallStatus.queued,
+        phone_number=request.phone_number,
+        message="Test call placed successfully.",
+        details={
+            "scenario": scenario.key,
+            "task_preview": scenario.mission[:120],
+            "voice_id": request.voice_id,
+        },
+    )
 
 
 @router.post(

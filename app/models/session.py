@@ -40,6 +40,7 @@ class CallSession:
     opening_task: Any = None            # asyncio.Task producing the opening line
     opening_spoken: bool = False        # True once the opening line has been played
     ended: bool = False                 # True once the AI has hung up
+    extra_prompt: str = ""              # Extra system-prompt text appended after the base prompt (test calls)
 
     def add_turn(self, role: str, content: str) -> None:
         self.history.append(ConversationTurn(role=role, content=content))
@@ -71,6 +72,7 @@ def create_session(
     task: str,
     info: dict[str, str],
     voice_id: str | None = None,
+    extra_prompt: str = "",
 ) -> CallSession:
     session = CallSession(
         call_sid=call_sid,
@@ -78,6 +80,7 @@ def create_session(
         task=task,
         info=info,
         voice_id=voice_id,
+        extra_prompt=extra_prompt,
     )
     _sessions[call_sid] = session
     return session
